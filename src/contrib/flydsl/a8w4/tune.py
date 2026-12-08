@@ -49,10 +49,13 @@ from .moe import (  # noqa: E402
 
 # (H, I, E local, E global, topk, expert_offset). XiaomiMiMo/MiMo-V2.6-Flash(-RL):
 # hidden 4096, moe_intermediate 2048, 256 routed experts, top-8, SiLU.
+# Kimi-K3.1-Pro: routed hidden 3584, moe_intermediate 3072, 896 routed experts, top-16,
+# SiTUv2.
 CASES = {
     "mimo-v2.6-flash-tp8": (4096, 256, 256, 256, 8, 0),
     "mimo-v2.6-flash-tp4": (4096, 512, 256, 256, 8, 0),
     "mimo-v2.6-flash-ep8": (4096, 2048, 32, 256, 8, 0),
+    "kimi-k3.1-pro-tp8": (3584, 384, 896, 896, 16, 0),
 }
 TOKENS = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 448, 512, 640,
           768, 1024, 1280, 1536, 2048, 2560, 3072, 4096, 6144, 8192, 12288, 16384, 24576, 32768]

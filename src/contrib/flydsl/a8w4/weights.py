@@ -13,13 +13,17 @@ consume):
 Output (one dict for every kernel, TP and EP): the "fd2" fast-decode form
   w1, w2            nibble order k0..k7 -> (k_j | k_{j+4} << 4) per dword, -0 -> +0,
                     W of groups that decode to 0 (scale <= channel max - 12) zeroed
-  w1_scale          per 32-K group: min(channel max code - group code, 11) * 8
-  w2_scale          same, followed by W2's per-channel max codes (int32 [E*H]);
-                    the TP gemm2 / fused kernels read them at that offset
-  w1_exp, w2_exp    per-output-channel max e8m0 code (int32 [E, 2I] / [E, H]);
-                    ``w2_exp`` is a view into the tail of ``w2_scale`` (no copy)
+  w1_scale,         flat bytes. Per 32-K group: min(channel max code - group code, 11)
+  w2_scale          * 8, followed by the weight's per-channel max codes (int32 [E*2I] /
+                    [E*H]); the TP gemm2 / fused kernels read W2's at that offset
+  w1_exp, w2_exp    per-output-channel max e8m0 code (int32 [E, 2I] / [E, H]): views
+                    into the tails of ``w1_scale`` / ``w2_scale`` (no copy)
   w1_fast_dec, w2_fast_dec = 2
 Bit-exact with decoding the original weights (``doc-mimo`` README section 7).
+
+The four tensors are the whole of it: ``weight_dict`` rebuilds the dict from them, so
+they can travel as the ``w1, w2, w1_scale, w2_scale`` arguments of another API
+(aiter's ``fused_moe``, which runs these kernels as one of its backends).
 """
 
 import torch
@@ -28,6 +32,9 @@ from ._vendor.a8w4_ops import channel_exponents
 from .kernels.tp_gemm1 import prep_w1_fast
 
 FAST_DEC = 2
+# Weight bytes ``_prepare`` transforms at a time: the transform takes about 10 times its
+# input in scratch memory, and a model's experts are loaded when it runs.
+PREP_CHUNK_BYTES = 64 << 20
 
 
 def prepare_weights(w1, w2, w1_scale, w2_scale):
@@ -36,20 +43,56 @@ def prepare_weights(w1, w2, w1_scale, w2_scale):
     E, n2, hk = w1.shape
     assert w2.shape[0] == E and w2.shape[1] == hk * 2 and w2.shape[2] * 2 == n2 // 2, (
         w1.shape, w2.shape)
-    out = dict(w1_fast_dec=FAST_DEC, w2_fast_dec=FAST_DEC)
-    for i, (w, s) in ((1, (w1, w1_scale)), (2, (w2, w2_scale))):
-        w_u8 = w.contiguous().view(torch.uint8)
-        s_u8 = s.view(torch.uint8).contiguous().view(-1)
-        exp = channel_exponents(w_u8, s_u8)  # from the ORIGINAL scales
-        wf, sf = prep_w1_fast(w_u8, s_u8, exp, FAST_DEC)
-        out[f"w{i}"] = wf
-        if i == 2:
-            n = sf.numel()
-            assert n % 4 == 0
-            sf = torch.cat([sf, exp.contiguous().view(-1).view(torch.uint8)])
-            exp = sf[n:].view(torch.int32).view(exp.shape)
-        out[f"w{i}_scale"] = sf
-        out[f"w{i}_exp"] = exp
+    w1, w1_scale = _prepare(w1, w1_scale)
+    w2, w2_scale = _prepare(w2, w2_scale)
+    return weight_dict(w1, w2, w1_scale, w2_scale)
+
+
+def _prepare(w, scale):
+    """One preshuffled weight [E, N, K/2] and its scales -> (the fd2 weight, its scale
+    bytes followed by the per-channel exponents), written a few experts at a time
+    into tensors of the final size."""
+    w_u8 = w.contiguous().view(torch.uint8)
+    s_u8 = scale.view(torch.uint8).contiguous().view(-1)
+    experts = w_u8.shape[0]
+    group_bytes = _group_scale_bytes(w_u8)
+    assert s_u8.numel() == group_bytes, (s_u8.numel(), group_bytes)
+    exp = channel_exponents(w_u8, s_u8)  # from the ORIGINAL scales
+    wf = torch.empty_like(w_u8)
+    sf = torch.empty(group_bytes + 4 * exp.numel(), dtype=torch.uint8, device=w_u8.device)
+    sf[group_bytes:].view(torch.int32).copy_(exp.view(-1))
+    per_expert = group_bytes // experts
+    step = max(1, PREP_CHUNK_BYTES // (w_u8.numel() // experts))
+    for e0 in range(0, experts, step):
+        e1 = min(e0 + step, experts)
+        scales = slice(e0 * per_expert, e1 * per_expert)
+        wf[e0:e1], sf[scales] = prep_w1_fast(w_u8[e0:e1], s_u8[scales], exp[e0:e1], FAST_DEC)
+    return wf, sf
+
+
+def _group_scale_bytes(w):
+    """Bytes of the per-group scales of ``w`` [E, N, K/2]: aiter's scale shuffle pads
+    the K / 32 groups of a channel to a multiple of 8."""
+    experts, n, kp = w.shape
+    return experts * n * ((kp * 2 + 255) // 256) * 8
+
+
+def is_prepared(w1, w2, w1_scale, w2_scale):
+    """Whether the four tensors are in the ``prepare_weights`` layout: flat byte scales
+    with 4 more bytes per output channel (its exponent) than aiter's own layouts."""
+    return all(
+        torch.is_tensor(s) and s.dtype == torch.uint8 and s.dim() == 1 and w.dim() == 3
+        and s.numel() == _group_scale_bytes(w) + 4 * w.shape[0] * w.shape[1]
+        for w, s in ((w1, w1_scale), (w2, w2_scale)))
+
+
+def weight_dict(w1, w2, w1_scale, w2_scale):
+    """The ``prepare_weights`` dict of its four tensors (``is_prepared``); no copy."""
+    out = dict(w1=w1, w2=w2, w1_scale=w1_scale, w2_scale=w2_scale, w1_fast_dec=FAST_DEC,
+               w2_fast_dec=FAST_DEC)
+    for name, w, s in (("w1_exp", w1, w1_scale), ("w2_exp", w2, w2_scale)):
+        # the offset is a multiple of 8, so the int32 view of the tail is aligned
+        out[name] = s[_group_scale_bytes(w):].view(torch.int32).view(w.shape[:2])
     return out
 
 

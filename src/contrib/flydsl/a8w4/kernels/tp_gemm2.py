@@ -913,7 +913,9 @@ def compile_a8w4_gemm2(
         def run_rows(rows):
             """A load, K loop, dequant and scatter for the first ``rows`` rows."""
             M_REPEAT = rows // 16  # 16-row MFMA blocks
-            A_LOADS = rows * TILE_K // (256 * 16)  # 16 B A copies per thread
+            # 16 B A copies per thread. TILE_K 128: one copy is 32 rows, so an odd
+            # count of 16-row blocks also stages the next 16 rows of the BM-row block.
+            A_LOADS = -(-rows * TILE_K // (256 * 16))
 
             a_src_tile, a_dst_tile = [], []
             for i in range_constexpr(A_LOADS):

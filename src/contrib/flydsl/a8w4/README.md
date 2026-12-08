@@ -1,6 +1,6 @@
 # a8w4：MiMo-V2.6-Flash 的 A8W4 MoE（gfx942，FlyDSL；TP / EP 一套接口）
 
-fp8 激活（FNUZ）× mxfp4 权重的 MoE，面向 MI300X / MI325X（gfx942）。TP 和 EP 共用一个入口 `a8w4_moe`：每次调用按（shape，token 数）查调优表，从 5 类 kernel 里选出当前上下文（激活函数、是否在 CUDA graph capture 中、token 数）允许的最快配置。EP 的 all-to-all 接收缓冲区（例如 MORI dispatch：按容量分配，有效行数只在 device 上）用 `a8w4_moe_dyn`，不做 host 同步，可以放进 CUDA graph（2.4 节）。调优表覆盖 XiaomiMiMo/MiMo-V2.6-Flash(-RL) 的 TP8、EP8 每卡 shape（另有 TP4），1–32768 tokens，SiLU 与 SiTUv2 各一组（TP4 只有 SiLU）。
+fp8 激活（FNUZ）× mxfp4 权重的 MoE，面向 MI300X / MI325X（gfx942）。TP 和 EP 共用一个入口 `a8w4_moe`：每次调用按（shape，token 数）查调优表，从 5 类 kernel 里选出当前上下文（激活函数、是否在 CUDA graph capture 中、token 数）允许的最快配置。EP 的 all-to-all 接收缓冲区（例如 MORI dispatch：按容量分配，有效行数只在 device 上）用 `a8w4_moe_dyn`，不做 host 同步，可以放进 CUDA graph（2.4 节）。调优表覆盖 XiaomiMiMo/MiMo-V2.6-Flash(-RL) 的 TP8、EP8 每卡 shape（另有 TP4），1–32768 tokens，SiLU 与 SiTUv2 各一组（TP4 只有 SiLU），以及 Kimi-K3.1-Pro 的 TP8 每卡 shape（SiTUv2）。推理框架也可以不直接调用本包，而是经 AITER 调用：AITER 把本包作为它的一个 kernel 后端，框架继续调用 `aiter.fused_moe`（2.5 节）。
 
 本目录是一个独立的 Python 包。kernel 只依赖 torch 和 FlyDSL 0.3.2，aiter 的 FlyDSL helper 已复制到 `_vendor/`。aiter 只在三处用到：TP 族 kernel 的路由排序（`moe_sorting`）、权重 preshuffle 辅助函数，以及测试和调优。
 
@@ -79,7 +79,8 @@ E 是 `W` 中的本地专家数，e0 = `expert_offset`。
 | `act`, `situ` | `"silu"`（默认）或 `"situv2"`；`situ=dict(situ_beta, situ_linear_beta, swiglu_limit)`。两族 kernel 都支持（5.8 节）；查表用该 act 的行（6.2 节） |
 | `config` | 强制使用某个配置（dict 或名字，例如 `"ep3k l128"`），不查表 |
 | `routing`, `csv_path` | 调优表的 key 和路径，默认 `"uniform"` 与 `configs/a8w4_moe_tuned.csv` |
-| 返回 | 新分配的 bf16 [M, H] |
+| `out` | 可选，连续的 bf16 [M, H]，结果直接写进去。不能与 `x` 重叠：kernel 先把它清零再累加，这时 `x` 还在被读。形状、dtype、device 不符或与 `x` 重叠时抛 `ValueError` |
+| 返回 | 新分配的 bf16 [M, H]；给了 `out` 时返回 `out` |
 
 ### 2.2 其他接口
 
@@ -95,17 +96,18 @@ E 是 `W` 中的本地专家数，e0 = `expert_offset`。
 | `default_config(shape, tokens)` | 表里没有该 shape 时的回退配置 |
 | `config_name` / `parse_config` | 配置 dict ↔ 名字 |
 | `weight_shape(W)` | 返回 (E, H, I) |
+| `weights.is_prepared(w1, w2, w1_scale, w2_scale)` | 四个张量是否是 `prepare_weights` 的布局（按 scale 的长度判断） |
+| `weights.weight_dict(w1, w2, w1_scale, w2_scale)` | 由这四个张量重建 `prepare_weights` 的 dict，不复制 |
 
 ### 2.3 使用约定
 
 - **权重**：`prepare_weights` 返回的 dict 包含：
   - `w1`, `w2`：nibble 重排后的 fp4；
-  - `w1_scale`：每个 32-K 组的 delta；
-  - `w2_scale`：同样是 delta，后面再接每通道最大 code；
-  - `w1_exp`, `w2_exp`：每通道最大 e8m0 code，其中 `w2_exp` 是 `w2_scale` 尾部的 view，不额外占显存；
+  - `w1_scale`, `w2_scale`：一维字节张量，前面是每个 32-K 组的 delta，后面接该权重每通道的最大 code；
+  - `w1_exp`, `w2_exp`：每通道最大 e8m0 code，是 `w1_scale` / `w2_scale` 尾部的 view，不额外占显存；
   - `w*_fast_dec=2`。
   
-  这套权重只有本包的 kernel 能读，aiter 的 CK / asm 路径不能用。
+  四个张量（`w1`, `w2`, `w1_scale`, `w2_scale`）就是全部内容，`weights.weight_dict` 可以从它们重建 dict，所以它们可以当作别的接口的 `w1, w2, w1_scale, w2_scale` 参数传递（2.5 节）。这套权重只有本包的 kernel 能读，aiter 的 CK / asm 路径不能用。
 - **首次调用**：每个配置第一次被调用时会 JIT 编译，FlyDSL 缓存为空时约 5–13 s（tp1k 5.5 s、ep3k l128 8 s、ep1k 13 s）。编译结果落盘在 `~/.flydsl/cache`（可用 `FLYDSL_RUNTIME_CACHE_DIR` 改位置），之后的进程直接加载。
 - **CUDA graph**：
   - `a8w4_moe` 会检查 `torch.cuda.is_current_stream_capturing()`，capture 期间只选 graph-safe 的配置（排除 `tp1kq`）。
@@ -142,13 +144,38 @@ out = a8w4_moe_dyn(x, W, topk_weights, topk_ids, m_valid, x_scale=None,
   - capture 期间第一次编译、加载 kernel 是可以的：FlyDSL 缓存为空时 capture 和 replay 都正常。
 - **性能**见 7.7 节。bf16 输入且估计准确时与 `a8w4_moe` 相同；fp8 分组 scale 输入在 ≥512 tokens 时慢 3–8%；估计值等于容量时，小 batch 多 14–28 us。
 
+### 2.5 由 AITER 调用（AITER 的 pyhip 后端）
+
+AITER 把本包当作它的一个 kernel 后端，和 FlyDSL 一样：pyhip 列在 AITER 的安装依赖里，接入代码在 AITER 的 `aiter/ops/pyhip/moe_a8w4.py`，本包里没有 AITER 相关的代码。框架只调用 AITER 的接口，不直接调用本包：
+
+```python
+# 进程启动前设置 AITER_USE_PYHIP_A8W4_MOE=1；默认 0，用 AITER 自己的 gfx942 a8w4 kernel
+from aiter.ops.shuffle import shuffle_moe_a8w4_gfx942
+
+# 输入与 prepare_weights 相同：aiter a16w4 preshuffle 之后的权重和 scale（W1 的行是 [gate; up]）
+# is_ep：这组专家是不是 EP 的一个 rank（之后的调用带 expert_mask）；框架按实际情况传
+w1, w2, w1_scale, w2_scale = shuffle_moe_a8w4_gfx942(w1, w2, w1_scale, w2_scale, is_ep=False)
+out = aiter.fused_moe.fused_moe(x, w1, w2, topk_weights, topk_ids, w1_scale=w1_scale, w2_scale=w2_scale,
+                                quant_type=QuantType.per_1x32, activation=ActivationType.Situv2,
+                                gate_mode="separated", beta=4.0, linear_beta=25.0, output=buf)
+```
+
+- **开关在加载权重时生效**：`AITER_USE_PYHIP_A8W4_MOE=1` 且本包能跑这组专家时（gfx942，`supported(default_config(...))`：I 是 128 的倍数且 ≥ 256，H 是 512 的倍数），`shuffle_moe_a8w4_gfx942` 调用 `prepare_weights`；否则它返回 AITER 自己的布局，本包跑不了时打一条 warning。`is_ep=True`（EP 的一个 rank）也算跑不了：AITER 的后端只接了本包给 TP rank 的调用方式（`expert_offset` 取默认值），EP 的入口没有接。之后的调用用哪套 kernel 只看权重布局，和调用时的环境变量无关。
+- **按权重布局分发**：`fused_moe` 用 `weights.is_prepared` 判断四个张量是不是本包的布局（按 scale 的长度判断），是就交给 `a8w4_moe`，配置由 `lookup_config` 按调优表选。AITER 第一次用到某个配置时打一行日志 `[fused_moe] using pyhip a8w4_moe '<配置>' for (...)`。其他布局的调用不经过本包，同一进程里其他模型、其他层的 `fused_moe` 不受影响。
+- **激活按 fp8 量化**：这些调用总是用 fp8 激活计算，不看 AITER 按 token 数选出的激活 dtype；显式传了别的 `quant_dtype_a` 会报错。
+- **不支持的调用直接报错**：这套权重 AITER 自己的 kernel 读不了，所以不能回退。以下情况抛 `NotImplementedError`，信息里写明原因：`quant_type` 不是 `per_1x32`、激活不是 SiTUv2 或不带 clamp 的 SiLU、`gate_mode` 不是 separated、输入或输出不是 bf16、给了 `a1_scale` / `a2_scale`、`expert_mask` / `num_local_tokens` / EP scatter、`doweight_stage1`、bias、`deterministic`、NVFP4 global scale、`post_gemm2_rms_weight`，以及 AITER 内部需要把两个 stage 拆开的调用（FHMoE 的共享专家、stage-2 override）。
+- **`output`**：传给 `a8w4_moe` 的 `out`，结果直接写入并返回它。
+- **CUDA graph**：capture 时按 capturing 选 graph-safe 配置；replay 不经过 Python。
+- **AITER 用到的本包接口**：`weights.prepare_weights` / `is_prepared` / `weight_dict`，`a8w4_moe(..., config=, out=)`，`lookup_config`、`supported`、`default_config`、`config_name`。改这些接口时要同时改 AITER 的 `aiter/ops/pyhip/moe_a8w4.py`。
+- **测试在 AITER 一侧**：`op_tests/test_pyhip_moe_a8w4_gfx942.py`（第 8 节）。
+
 ## 3. 文件与依赖
 
 ```
 a8w4/
   __init__.py                  公开接口
   moe.py                       a8w4_moe / a8w4_moe_dyn、5 类 runner、能力过滤 supported()、调优表查找（lookup_config / dyn_config）
-  weights.py                   prepare_weights（fd2 权重）、shuffle_mxfp4、weight_shape
+  weights.py                   prepare_weights（fd2 权重）、is_prepared / weight_dict、shuffle_mxfp4、weight_shape
   tune.py                      调优 CLI：tune / merge / show / verify / candidates
   ref.py                       测试与调优用：随机权重和路由、模拟 fp8 量化的 fp32 参考、冷 cache 计时
   configs/a8w4_moe_tuned.csv   调优表（每个点保存全部候选的耗时）
@@ -187,8 +214,8 @@ EP 族（`ep3k` / `ep1k`）和 `prepare_weights` 在运行时都不需要 aiter�
 
 | 类别 | 流程（launch 数） | 适用场景 | 结构限制（`supported()`） | graph-safe |
 |---|---|---|---|---|
-| `tp2k` | moe_sorting → row_quant → gemm1（q8s）→ gemm2（4） | TP 小 / 中 batch | I % 256、H % 512；`g2nt4` 只支持 I = 256 | 是 |
-| `tp1k` | moe_sorting → row_quant → 融合 kernel（3） | TP 大 batch | I % 256；每个 CTA ≤ 512 列 inter | 是 |
+| `tp2k` | moe_sorting → row_quant → gemm1（q8s）→ gemm2（4） | TP 小 / 中 batch | I % 128 且 I ≥ 256、H % 512；`g2nt4` 只支持 I = 256 | 是 |
+| `tp1k` | moe_sorting → row_quant → 融合 kernel（3） | TP 大 batch | I % 128 且 I ≥ 256；每个 CTA ≤ 512 列 inter | 是 |
 | `tp1kq` | 同上，融合 kernel 换成 persistent 工作队列（3） | TP 4096 tokens 左右 | 只支持 I = 256 | **否** |
 | `ep3k` | ep_prep → ep gemm1 → ep gemm2（3） | EP 全部 batch；`a8w4_moe_dyn` 只用它 | 本地专家 ≤ 32、64 % topk == 0、gemm2 的 K 循环 I/ARB ≥ 8、M < 65536 | 是 |
 | `ep1k` | 单个 persistent launch（1） | EP 极小 batch（实测没有一个点最快） | 同 ep3k，另需 topk = 8、I % 2048、M ≤ 512 | 是 |
@@ -225,6 +252,11 @@ gemm2：A2·W2ᵀ（按 128-K 组的 scale 重标定）× 通道因子 × 路由
 ```
 
 - **MFMA 与 fp8**：MFMA 用 16×16×32 fp8，fp32 累加。fp8 是 gfx942 的 FNUZ 格式，量化时饱和到 ±240、round-to-nearest-even、不产生 -0。
+- **量化 scale**：都是 f32，取 amax / 240（全零的组取 1.0），不取 2 的幂。
+  - 量化算的是 `x × (1 / scale)`，倒数先算好，再饱和、取整。x 和中间结果都是 bf16（8 位尾数），`240 · x / amax` 经常正好落在两个 fp8 码的中点；这些元素取哪一个码由 `1 / scale` 的舍入方向决定，同一行里方向一致，与 `x / scale` 再 round-to-nearest-even 的结果不同。实测 16384 行随机 bf16 输入里有 343 行、共 10942 个码不同（单行最多约 200 个），其余逐位相同；要逐位复现 kernel 的码，参考实现必须用同样的算术。
+  - x 每行一个：一行只有一个标量，可以整体提到点积外面，gemm1 的 K 循环只做 MFMA，scale 在 epilogue 里和通道因子一起乘一次；一行量化一次，路由到的所有专家共用。
+  - 中间结果每（行, 128 列）一个：128 列正好是 gemm1 一个 tile 算出的列数，amax 在这个 tile 自己的 epilogue 里就能求出，量化不需要单独的 kernel；gemm2 的 K = I 只有 I/128 组，每组的部分和乘上该组的 scale（tp2k 的 gemm2 每组一套累加器，fused kernel 用一套累加器在组边界重标定）。
+  - 这与 Hopper 上 fp8 激活的通行做法一致：humming（vLLM 的量化 GEMM 后端）在 SM90 上也是动态的 f32 scale（absmax / 448，每 token 一个或每 token 每 128 列一个），mxfp4 权重同样是把 e8m0 组 scale 并进 fp4→fp8 的查表（5.2 节）。
 - **排序格式**：沿用 aiter `moe_sorting` 的约定。
   - `sorted_ids = token | slot<<24`，填充行为 `M | topk<<24`；
   - 每个专家的行数补齐到 block_m 的整数倍；
@@ -252,9 +284,13 @@ gemm2：A2·W2ᵀ（按 128-K 组的 scale 重标定）× 通道因子 × 路由
 - **效果**：gemm1 K 循环每个 wave 每次迭代的 VALU 从 531 条降到 325 条（−39%），gemm2 整个 kernel 的 VALU −29%。端到端只快 7–11%，因为 750 W 功耗墙下瓶颈转成了功耗。
 - **布局**：改写直接在标准 preshuffle 布局上做，不需要先 unshuffle。
   - W 字节按 `(N/16, K/128, klane 4, nlane 16, 16 B)` 排列；
-  - scale 字节按 `(N/32, K/256, klane, nlane, kpack 2, npack 2)` 排列；
+  - scale 字节按 `(N/32, ⌈K/256⌉, klane, nlane, kpack 2, npack 2)` 排列：aiter 的 shuffle 把每通道的 K/32 个组补到 8 的倍数（K = 384 的 12 组存成 16 组），补出来的组不参与计算；
   - 准备函数会断言由此换算出的每通道最大值与 `channel_exponents` 一致，以此校验映射。
-- **W2 的通道最大 code**：fd2 改写 scale 后，kernel 没法再从 scale 里算出通道最大值，所以把这些值接在 `w2_scale` 后面。TP kernel 从偏移 `WS_BYTES` 处读，EP kernel 读 `w2_exp`（同一段字节的 view）。
+- **W2 的通道最大 code**：fd2 改写 scale 后，kernel 没法再从 scale 里算出通道最大值，所以把这些值接在 `w2_scale` 后面。TP kernel 从偏移 `WS_BYTES` 处读，EP kernel 读 `w2_exp`（同一段字节的 view）。W1 的通道最大 code 也接在 `w1_scale` 后面，kernel 仍通过 `w1_exp`（这段字节的 view）读；这样四个张量就带全了内容（2.3 节）。
+- **分块准备**：改写要用的临时显存约为输入的 10 倍，而服务加载模型时，所有层的专家权重已经在 GPU 上。
+  - `prepare_weights` 先按最终大小分配输出，再每次改写约 64 MiB 的专家（`weights.PREP_CHUNK_BYTES`）写进去，结果与整块改写逐字节相同。
+  - Kimi-K3.1-Pro TP8 一层的专家（输入 1.84 GiB）：整块改写时显存峰值比起始高 10.4 GiB，分块后为 2.4 GiB。
+  - 临时张量释放后仍留在 torch 的分配器里。逐层准备时，调用方可以在每层之后调用 `torch.cuda.empty_cache()` 把它们还给设备。
 
 ### 5.3 tp2k：gemm1（q8s）+ gemm2（base / nt4）
 
@@ -386,10 +422,10 @@ ARB 是每个 K-tile 每行 A 的字节数，默认 256。`t16` 的 gemm2 用窄
 
 **每个点保存全部候选的耗时**，而不是只存最快的那个，这样运行时才能按上下文过滤（capture 时排除 tp1kq，超过 512 tokens 时排除 ep1k）。现有内容：
 
-- 3 个 shape（TP8 4096/256/256/256/8、TP4 4096/512/256/256/8、EP8 4096/2048/32/256/8），routing 都是 uniform；
-- act：3 个 shape 都有 silu 行，TP8、EP8 另有 situv2 行；
-- 每组（shape, act）35 个点（1, 2, 3, 4, 6, 8, 12, … , 24576, 32768）；
-- 共 2000 行（silu 1140、situv2 860）。
+- MiMo-V2.6-Flash 的 3 个 shape（TP8 4096/256/256/256/8、TP4 4096/512/256/256/8、EP8 4096/2048/32/256/8）和 Kimi-K3.1-Pro 的 TP8 shape（3584/384/896/896/16），routing 都是 uniform；
+- act：MiMo 的 3 个 shape 都有 silu 行，TP8、EP8 另有 situv2 行；Kimi 只有 situv2 行；
+- 每组（shape, act）35 个点（1, 2, 3, 4, 6, 8, 12, … , 24576, 32768）；Kimi 多 5、7 两个点（8 路并发 decode 时每一种 batch 大小都有自己的点）；
+- 共 2222 行（silu 1140、situv2 1082）。
 
 各组的来源和生成命令见 [configs/README.md](configs/README.md)。
 
@@ -412,7 +448,7 @@ ARB 是每个 K-tile 每行 A 的字节数，默认 256。`t16` 的 gemm2 用窄
   - ep3k 的 5 个配置；
   - ep1k。
   
-  过滤后 TP8 有 11 个候选，TP4 有 8 个，EP8 有 14 个。
+  过滤后 MiMo 的 TP8 有 11 个候选，TP4 有 8 个，EP8 有 14 个；Kimi 的 TP8（I = 384）有 6 个：tp2k 的 4 个 base 配置和 tp1k 的 bcm1 / bcm2（ks1，每个 CTA 384 列）。
 - **流程**：每个 token 数跑 `--rounds`（默认 3）轮，每轮重新抽一次路由。小 batch 时本卡的工作量取决于抽到的路由，例如 EP8 1 token 时约 1/3 的抽样没有本地专家。每轮对每个候选：
   - 先与参考实现比 cos，≥ 5e-3 的判为 BAD 并剔除；
   - 再计时（冷 cache，`--iters` 次取中位数）；
@@ -606,20 +642,32 @@ profile 中的 kernel 名：
 
 ## 8. 正确性与测试
 
-- **参考实现**：`ref.ref_moe` 是 fp32 参考，按 kernel 的方式模拟 fp8 量化：x 每行量化一次，中间结果每（行, 128 列）量化一次。剩下的差别只来自累加顺序和 bf16 输出。阈值是 cos 差 < 5e-3，实测 1e-5 到 3.5e-4。
-- **`tests/test_a8w4_moe.py`**：本机结果为 84 passed、1 skipped（ep1k 在 600 tokens 时不支持）。覆盖范围：
-  - 每类 kernel 对参考实现，用 TP8 和 EP8 shape；EP 用 rank 3、全局专家 id，tokens 取 1 / 77 / 600；
+- **参考实现**：`ref.ref_moe` 是 fp32 参考，按 kernel 的方式模拟 fp8 量化：x 每行量化一次，中间结果每（行, 128 列）量化一次。它用 `x / scale` 取整，中间结果不经过 bf16；kernel 用 `x × (1 / scale)`，中间结果先舍入到 bf16（5.1 节）。所以除了累加顺序和 bf16 输出，落在两个 fp8 码中点附近的元素取到的码也可能不同。阈值是 cos 差 < 5e-3，实测 1e-5 到 3.5e-4。
+- **`tests/test_a8w4_moe.py`**：本机结果为 115 passed、1 skipped（ep1k 在 600 tokens 时不支持）。覆盖范围：
+  - 每类 kernel 对参考实现，用 MiMo 的 TP8、EP8 shape 和 Kimi-K3.1-Pro 的 TP8 shape（I = 384）；EP 用 rank 3、全局专家 id，tokens 取 1 / 77 / 600；
   - `a8w4_moe` 查表调用，tokens 包括不在调优点上的值；
+  - `out`：每族 kernel 都把结果写进调用方给的缓冲区；与 `x` 重叠、形状或 dtype 不符时抛 `ValueError`；
   - 调优表的 act key：`lookup_config` 和 `dyn_config` 分别查 silu、situv2 的行；没有 situv2 行的 shape，以及没有 act 列的旧表，退回 silu 行；
   - CUDA graph：capture 期间只选 graph-safe 配置，多次 replay 的结果与 eager 一致；
   - situv2：
     - 两个 shape 上的全部配置（tp2k / tp1k / tp1kq，ep3k 的 5 个配置，ep1k）对参考实现；
     - 查表用 situv2 的行（EP shape 选中 EP 族），`a8w4_moe` 端到端正确；β = 0 时抛 `ValueError`；
     - `a8w4_moe_dyn`：s16（非 TR）和 m64（TR）两种 epilogue，bf16 / fp8 输入；
-  - `w2_exp` 确实是 `w2_scale` 尾部的 view；
+  - `w1_exp` / `w2_exp` 确实是 `w1_scale` / `w2_scale` 尾部的 view，`weight_dict` 能从四个张量重建 dict，`is_prepared` 不会把 aiter 的 a16w4 布局认成本包的布局；
+  - `prepare_weights` 分块改写（I = 384，最后一块不满）与一次改写全部专家的结果逐字节相同；
   - `a8w4_moe_dyn` 对参考实现：bf16 输入和 fp8 分组 scale 输入，容量 512，有效行数 0 / 1 / 37 / 300，无效行填 NaN 和随机 id；
   - `a8w4_moe_dyn` 的 CUDA graph：估计值 128，一次 capture 后依次用有效行数 64 / 1 / 400 / 0 / 512 replay，结果与 eager 一致；
   - `dyn_config`：只返回支持的 ep3k 配置；TP8 shape（256 个本地专家）抛 `ValueError`。
+- **经 AITER 调用的测试在 AITER 仓库里**（`op_tests/test_pyhip_moe_a8w4_gfx942.py`，2.5 节的接法）：本机全部通过。它按 AITER 的 op test 规范写（`@benchmark`、`run_perftest`、`checkAllclose`、结尾的汇总表），不 import 本包：
+  - 参考实现用 AITER 自己的 `torch_moe_stage1` / `torch_moe_stage2`，激活按 kernel 的算术量化（x 每行一个 scale，中间结果先舍入到 bf16、再每（行, 128 列）一个 scale，都是 `x × (1 / scale)`）；
+  - 判定是逐元素的 `checkAllclose`（rtol 1e-2，atol 取参考值最大绝对值的 2%，与 AITER 另外两个 gfx942 a8w4 测试相同）；
+  - 汇总表：Kimi-K3 的（3584, 512）和（3584, 384）两个 shape，1 / 8 / 300 / 1024 / 16384 tokens，结果写进调用方填了 NaN 的 `output`；本机 10 行的超差比例都是 0，cos 差约 1.5e-5；
+  - 同一组输入再测一次不传 `output`、x 是带行跨度的 view 的调用；
+  - `shuffle_moe_a8w4_gfx942`：开关关闭时是 AITER 的布局，打开时是本包的布局（形状和 dtype 不变）；本包跑不了的专家（I = 128）和以 `is_ep=True` 声明的 EP rank 保持 AITER 的布局；GUGU 的 W1 抛 `ValueError`；
+  - CUDA graph：capture 后换输入 replay，结果正确；
+  - 激活参数：非默认的 SiTUv2 β、不带上限的 SiLU 都对参考实现正确；
+  - `doweight_stage1`、`quant_dtype_a=bf16`、`deterministic`、`expert_mask`、带上限的 SiLU、需要把两个 stage 拆开的调用（`fused_moe_prepare_stage2`）抛 `NotImplementedError`；
+  - AITER 布局的权重仍由 AITER 自己的 kernel 执行，调用时开关是开还是关结果相同。
 - **`tests/test_a8w4_mori_ep8.py`**（8 张 gfx942，需要 mori）：按 sglang `--moe-a2a-backend mori`（normal 模式，IntraNode kernel）的步骤跑一整层 EP8 MoE：aiter 每（token, 128）fp8 量化 → MORI dispatch → `a8w4_moe_dyn` → MORI combine。
   - 参考值：每卡用 fp32 算本卡专家在所有卡 token 上的结果（x 用 dispatch 出去的 fp8 反量化值），再跨卡求和；
   - 每卡 token 数：每卡 64、不均匀（含空闲卡和只有 1 个 token 的卡）、每卡 4096（MORI 容量上限）；
@@ -727,7 +775,7 @@ python a8w4/tests/test_a8w4_mori_tp8.py --allreduce aiter --act silu situv2 \
   - aiter custom all-reduce 处理 ≤ 64 MiB 的输入（H 4096 时 T ≤ 8192），更大的回退 RCCL。窗口可用 `AITER_CUSTOM_AR_MAX_SIZE` / `AITER_CUSTOM_AR_MIN_SIZE` 调整；
   - eager 时 aiter 先把输入拷进自己注册过的缓冲区再归约；
   - graph 下 capture 结束时把 graph 里的输入地址注册给各卡，省掉这次拷贝。
-- **shape 限制**：只走 TP 族 kernel。每卡的 inter_dim（`--inter-dim` / 8）须是 256 的倍数，H 须是 512 的倍数（9.1 节 tp2k / tp1k 各行）。调优表里只有 MiMo-V2.6-Flash TP8 / TP4 的 shape，其他 shape 用未调优的 `default_config`（tp2k bm64 base）。
+- **shape 限制**：只走 TP 族 kernel。每卡的 inter_dim（`--inter-dim` / 8）须是 128 的倍数且不小于 256，H 须是 512 的倍数（9.1 节 tp2k / tp1k 各行）。调优表里的 TP shape 只有 MiMo-V2.6-Flash 的 TP8 / TP4 和 Kimi-K3.1-Pro 的 TP8（后者只有 situv2 行），表里没有的用未调优的 `default_config`（tp2k bm64 base）。
 - **其他**：
   - x 和路由在 rank 0 生成后广播，每卡的权重分片随机生成（seed = rank）；
   - SiTUv2 参数同 8.1；
@@ -739,12 +787,12 @@ python a8w4/tests/test_a8w4_mori_tp8.py --allreduce aiter --act silu situv2 \
 
 | 部分 | model_dim (H) | inter_dim (I) | 其他 |
 |---|---|---|---|
-| `prepare_weights`（`channel_exponents`、fd2） | 256 的倍数；H ≥ 4096 时须为 512 的倍数（4352 报 `unsupported scale group geometry`） | 256 的倍数 | |
+| `prepare_weights`（`channel_exponents`、fd2） | 256 的倍数；H ≥ 4096 时须为 512 的倍数（4352 报 `unsupported scale group geometry`） | 128 的倍数 | |
 | row_quant / ep_prep 量化 | row_quant：256 的倍数；ep_prep：512 的倍数 | — | |
 | tp2k gemm1（q8s） | 256 的倍数 | 128 的倍数 | |
-| tp2k gemm2 base | 512 的倍数（`CHUNK_N=512`） | 256 的倍数 | |
+| tp2k gemm2 base | 512 的倍数（`CHUNK_N=512`） | 128 的倍数，≥ 256（奇数倍时 K tile 为 128） | |
 | tp2k gemm2 nt4 | 512 的倍数 | 只能是 256 | |
-| tp1k | 256 的倍数 | 256 的倍数，(I/128) % ksplit == 0，每个 CTA ≤ 512 列 | |
+| tp1k | 256 的倍数 | 128 的倍数，≥ 256，(I/128) % ksplit == 0，每个 CTA ≤ 512 列 | |
 | tp1kq | 256 的倍数 | 只能是 256 | 不是 graph-safe |
 | ep3k | 512 的倍数 | I/ARB ≥ 8 且为 4 的倍数（ARB 128：I ≥ 1024；ARB 256：I ≥ 2048） | 本地专家 ≤ 32，64 % topk == 0，M < 65536（`a8w4_moe_dyn` 的 M 是缓冲区容量） |
 | ep1k | 同上 | I % 2048 == 0 | 同上，另需 topk = 8、M ≤ 512 |
@@ -799,6 +847,7 @@ python a8w4/tests/test_a8w4_mori_tp8.py --allreduce aiter --act silu situv2 \
 
 ### 9.6 集成到推理框架
 
+- **两种接法**：框架直接调用 `a8w4_moe`（下面的 sglang method 就是这样）；或者经 AITER 调用（2.5 节）：框架保留原有的 `aiter.fused_moe` 调用，只在加载权重时调用 AITER 的 `shuffle_moe_a8w4_gfx942`，用不用本包由 AITER 的 `AITER_USE_PYHIP_A8W4_MOE` 决定，框架的代码里不出现本包。Kimi-K3.1-Pro 用的是后一种。
 - **加载权重时**：调用 `prepare_weights`。fd2 权重会替换原 mxfp4 权重；原权重如果还要给别的路径用，需要另外保留。
 - **warmup**：capture 前先用同样的 M eager 调用一次。配置按 token 数选择，ep_prep 也按 M·topk 是否超过 2048 分成两种编译变体，TP 族的 expert mask 等缓存也在第一次调用时分配。capture 期间第一次编译、加载 kernel 本身可以工作（在 `a8w4_moe_dyn` 上验证过），但缓存张量会分配到 graph 的私有内存池里。
 - **跨卡归约**：TP 用 all-reduce，EP 用 reduce-scatter / combine。

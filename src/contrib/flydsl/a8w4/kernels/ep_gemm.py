@@ -1603,13 +1603,14 @@ def pick_cfg(tokens):
             return CFGS[name]
 
 
-def ep_moe(x, W, topk_weights, topk_ids, *, e0, adt="fp8", cfg=None, act="silu", **situ):
+def ep_moe(x, W, topk_weights, topk_ids, *, e0, adt="fp8", cfg=None, out=None, act="silu",
+           **situ):
     """EP8 local MoE: bf16 x [M, H] -> bf16 [M, H] = sum over the token's LOCAL
     experts of w * expert(x) (global ``topk_ids``; the rank owns the experts
     [e0, e0 + E), E = the local weight count, in that order).
     ``adt``: "fp8" (a8w4) or "bf16" (a16w4); ``cfg``: an entry of ``CFGS`` (None:
     ``pick_cfg(M)``). ``act``: "silu" or "situv2"; ``situ``: situ_beta /
-    situ_linear_beta / swiglu_limit (see ``ep_gemm1``).
+    situ_linear_beta / swiglu_limit (see ``ep_gemm1``). Written into ``out`` if given.
     3 launches: prep (sort + x quant), gemm1 (+ zeroes the output), gemm2."""
     M, H = x.shape
     cfg = cfg if cfg is not None else pick_cfg(M)
@@ -1631,7 +1632,8 @@ def ep_moe(x, W, topk_weights, topk_ids, *, e0, adt="fp8", cfg=None, act="silu",
         g2.pop("arb", None)
         g1.update(cfg.get("bf16", {}).get("g1", {}))
         g2.update(cfg.get("bf16", {}).get("g2", {}))
-    out = torch.empty((M, H), dtype=torch.bfloat16, device=x.device)
+    if out is None:
+        out = torch.empty((M, H), dtype=torch.bfloat16, device=x.device)
     if fp8:
         a = torch.empty((sorted_size, I), dtype=torch.uint8, device=x.device)
         a_s = torch.empty((sorted_size, I // QG1), dtype=torch.float32, device=x.device)

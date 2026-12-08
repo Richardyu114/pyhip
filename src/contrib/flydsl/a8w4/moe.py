@@ -97,7 +97,8 @@ def supported(cfg, shape, *, act="silu", capturing=False, tokens=None, prequanti
     if act not in ACTS or (prequantized and not k.startswith("tp")):
         return False
     if k.startswith("tp"):
-        if I % 256 or H % 512:
+        # I an odd multiple of 128 (384): gemm2 runs 128-wide K tiles
+        if I % 128 or I < 256 or H % 512:
             return False
         if k == "tp2k":
             return cfg["g2"] != "nt4" or I == 256
@@ -132,22 +133,24 @@ def _expert_mask(n_global, e0, n_local, device):
     return _MASKS[key]
 
 
-def _sort(topk_ids, topk_weights, shape, e0, block_m):
+def _sort(topk_ids, topk_weights, shape, e0, block_m, out=None):
     """aiter moe_sorting (local expert ids with an expert_mask in EP) -> (sorted_ids,
-    sorted_weights, sorted_expert_ids, num_valid_ids, zeroed bf16 out [M, H])."""
+    sorted_weights, sorted_expert_ids, num_valid_ids, zeroed bf16 out [M, H]); the
+    sort zeroes a caller ``out`` and returns it."""
     from aiter.fused_moe import moe_sorting
 
     H, _, E, EGl, _ = shape
     mask = _expert_mask(EGl, e0, E, topk_ids.device) if (E != EGl or e0) else None
+    dest = {} if out is None else dict(output=out)
     return moe_sorting(topk_ids, topk_weights, EGl, H, torch.bfloat16, block_m,
-                       expert_mask=mask)[:5]
+                       expert_mask=mask, **dest)[:5]
 
 
-def _run_tp2k(cfg, x, W, tw, ti, shape, e0, akw, x_scale=None):
+def _run_tp2k(cfg, x, W, tw, ti, shape, e0, akw, x_scale=None, out=None):
     H, I, E, _, topk = shape
     bm = cfg["block_m"]
     groups = I // 128
-    sids, sw, seids, nv, out = _sort(ti, tw, shape, e0, bm)
+    sids, sw, seids, nv, out = _sort(ti, tw, shape, e0, bm, out)
     x8, xs = quantize_rows(x) if x_scale is None else (x, x_scale)
     sorted_size = seids.numel() * bm
     buf = torch.empty(sorted_size * (I + groups * 4), dtype=torch.uint8, device=x.device)
@@ -158,7 +161,8 @@ def _run_tp2k(cfg, x, W, tw, ti, shape, e0, akw, x_scale=None):
     nd = sorted_size * I
     a2 = buf[:nd].view(torch.float8_e4m3fnuz).view(sorted_size, I)
     a2s = buf[nd:].view(torch.float32).view(sorted_size, groups)
-    kw = dict(tile_n=128, b_cache_mod=2, xcd_swizzle=0, dyn_rows=True)
+    kw = dict(tile_n=128, b_cache_mod=2, xcd_swizzle=0, dyn_rows=True,
+              tile_k=128 if I % 256 else 256)
     if cfg["g2"] == "nt4":
         kw.update(n_tiles=4, epilog="direct64", row_vgpr=True)
     G2.a8w4_gemm2(a2, a2s, W["w2"], W["w2_scale"], sids, sw, seids, nv, out,
@@ -166,9 +170,9 @@ def _run_tp2k(cfg, x, W, tw, ti, shape, e0, akw, x_scale=None):
     return out
 
 
-def _run_tp1k(cfg, x, W, tw, ti, shape, e0, akw, x_scale=None):
+def _run_tp1k(cfg, x, W, tw, ti, shape, e0, akw, x_scale=None, out=None):
     I, topk = shape[1], shape[4]
-    sids, sw, seids, nv, out = _sort(ti, tw, shape, e0, F.BM)
+    sids, sw, seids, nv, out = _sort(ti, tw, shape, e0, F.BM, out)
     x8, xs = quantize_rows(x) if x_scale is None else (x, x_scale)
     ks = cfg["ksplit"]
     return F.a8w4_fmoe_bm64(x8, xs, W, sids, sw, seids, nv, out, topk=topk,
@@ -176,19 +180,21 @@ def _run_tp1k(cfg, x, W, tw, ti, shape, e0, akw, x_scale=None):
                             ksplit=ks, **akw)
 
 
-def _run_tp1kq(cfg, x, W, tw, ti, shape, e0, akw, x_scale=None):
-    sids, sw, seids, nv, out = _sort(ti, tw, shape, e0, Q.BM)
+def _run_tp1kq(cfg, x, W, tw, ti, shape, e0, akw, x_scale=None, out=None):
+    sids, sw, seids, nv, out = _sort(ti, tw, shape, e0, Q.BM, out)
     x8, xs = quantize_rows(x) if x_scale is None else (x, x_scale)
     return Q.a8w4_fmoe_bm64q(x8, xs, W, sids, sw, seids, nv, out, topk=shape[4],
                              b_cache_mod=cfg["bcm"], **akw)
 
 
-def _run_ep3k(cfg, x, W, tw, ti, shape, e0, akw):
-    return EG.ep_moe(x, W, tw, ti, e0=e0, adt="fp8", cfg=EG.CFGS[cfg["cfg"]], **akw)
+def _run_ep3k(cfg, x, W, tw, ti, shape, e0, akw, out=None):
+    return EG.ep_moe(x, W, tw, ti, e0=e0, adt="fp8", cfg=EG.CFGS[cfg["cfg"]], out=out,
+                     **akw)
 
 
-def _run_ep1k(cfg, x, W, tw, ti, shape, e0, akw):
-    return ES.ep_moe_small(x, W, tw, ti, e0=e0, adt="fp8", maxm=cfg["maxm"], **akw)
+def _run_ep1k(cfg, x, W, tw, ti, shape, e0, akw, out=None):
+    return ES.ep_moe_small(x, W, tw, ti, e0=e0, adt="fp8", maxm=cfg["maxm"], out=out,
+                           **akw)
 
 
 RUNNERS = dict(tp2k=_run_tp2k, tp1k=_run_tp1k, tp1kq=_run_tp1kq, ep3k=_run_ep3k,
@@ -202,14 +208,25 @@ def _check_row_scale(x, x_scale, rows):
         raise ValueError("expected FNUZ input with contiguous FP32 x_scale [M] on the input device")
 
 
+def _check_out(out, x, rows, hidden):
+    if (out.shape != (rows, hidden) or out.dtype != torch.bfloat16 or out.device != x.device
+            or not out.is_contiguous()):
+        raise ValueError("expected a contiguous bf16 out [M,H] on the input device")
+    # out is zeroed and accumulated into while x is still being read
+    if out.data_ptr() < x.data_ptr() + x.nbytes and x.data_ptr() < out.data_ptr() + out.nbytes:
+        raise ValueError("out overlaps x")
+
+
 def run_config(cfg, x, W, topk_weights, topk_ids, *, expert_offset=0, num_experts=None,
-               act="silu", situ=None, x_scale=None):
+               act="silu", situ=None, x_scale=None, out=None):
     """Run one explicit config (dict or name); no table lookup."""
     if isinstance(cfg, str):
         cfg = parse_config(cfg)
     E, H, I = weight_shape(W)
     shape = (H, I, E, num_experts or E, topk_ids.shape[1])
     akw = dict(act=act, **(situ or {}))
+    if out is not None:
+        _check_out(out, x, topk_ids.shape[0], H)
     if x_scale is not None:
         if x.shape != (topk_ids.shape[0], H) or not x.is_contiguous():
             raise ValueError("expected contiguous activations [M,H]")
@@ -220,8 +237,9 @@ def run_config(cfg, x, W, topk_weights, topk_ids, *, expert_offset=0, num_expert
                          capturing=torch.cuda.is_current_stream_capturing()):
             raise ValueError(f"unsupported prequantized MoE config {cfg} for shape {shape}")
         return RUNNERS[cfg["kind"]](cfg, x, W, topk_weights, topk_ids, shape,
-                                    expert_offset, akw, x_scale=x_scale)
-    return RUNNERS[cfg["kind"]](cfg, x, W, topk_weights, topk_ids, shape, expert_offset, akw)
+                                    expert_offset, akw, x_scale=x_scale, out=out)
+    return RUNNERS[cfg["kind"]](cfg, x, W, topk_weights, topk_ids, shape, expert_offset, akw,
+                                out=out)
 
 
 # =============================================================================
@@ -317,7 +335,8 @@ def dyn_config(shape, tokens, *, act="silu", routing="uniform", csv_path=DEFAULT
 
 
 def a8w4_moe(x, W, topk_weights, topk_ids, *, expert_offset=0, num_experts=None, act="silu",
-             situ=None, config=None, routing="uniform", csv_path=DEFAULT_CSV, x_scale=None):
+             situ=None, config=None, routing="uniform", csv_path=DEFAULT_CSV, x_scale=None,
+             out=None):
     """A8W4 MoE partial sum of this rank's experts: bf16 x [M, H] -> bf16 [M, H].
 
     W: ``prepare_weights`` output (E local experts). topk_weights f32 [M, topk],
@@ -328,7 +347,9 @@ def a8w4_moe(x, W, topk_weights, topk_ids, *, expert_offset=0, num_experts=None,
     name, see ``config_name``) to force, else the tuned table at ``csv_path`` decides.
     For prequantized FNUZ input, pass contiguous FP32 x_scale [M], one scale per row.
     The TP family consumes the supplied pair directly, including during graph capture.
-    Under CUDA-graph capture only graph-safe configs are picked."""
+    Under CUDA-graph capture only graph-safe configs are picked.
+    out: a contiguous bf16 [M, H] buffer to write the result into (and return); it must
+    not overlap x, which is still being read when out is zeroed."""
     E, H, I = weight_shape(W)
     M, topk = topk_ids.shape
     assert x.shape == (M, H) and x.is_contiguous(), x.shape
@@ -339,14 +360,14 @@ def a8w4_moe(x, W, topk_weights, topk_ids, *, expert_offset=0, num_experts=None,
     if M == 0:
         if x_scale is not None:
             _check_row_scale(x, x_scale, M)
-        return x.new_empty((0, H), dtype=torch.bfloat16)
+        return out if out is not None else x.new_empty((0, H), dtype=torch.bfloat16)
     shape = (H, I, E, num_experts or E, topk)
     if config is None:
         config = lookup_config(shape, M, act=act,
                                capturing=torch.cuda.is_current_stream_capturing(),
                                routing=routing, csv_path=csv_path, prequantized=x_scale is not None)
     return run_config(config, x, W, topk_weights, topk_ids, expert_offset=expert_offset,
-                      num_experts=num_experts, act=act, situ=situ, x_scale=x_scale)
+                      num_experts=num_experts, act=act, situ=situ, x_scale=x_scale, out=out)
 
 
 def a8w4_moe_dyn(x, W, topk_weights, topk_ids, m_valid, *, x_scale=None, expert_offset=0,

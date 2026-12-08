@@ -583,9 +583,9 @@ SMALL_CFG = dict(bm=32, nw=2, c1=1, c2=4, pf=4, rowv=(16, 32), wpc=2)
 
 
 def ep_moe_small(x, W, topk_weights, topk_ids, *, e0, adt="fp8", maxm=512, cfg=None,
-                 act="silu", **situ):
+                 out=None, act="silu", **situ):
     """Fused small-batch EP8 MoE (one launch): bf16 x [M, H] -> bf16 [M, H]; same
-    contract as ``ep_gemm.ep_moe`` (incl. ``act`` / ``situ``). ``M <= maxm``
+    contract as ``ep_gemm.ep_moe`` (incl. ``out`` / ``act`` / ``situ``). ``M <= maxm``
     (compile-time capacity)."""
     cfg = dict(SMALL_CFG, **(cfg or {}))
     M, H = x.shape
@@ -598,7 +598,8 @@ def ep_moe_small(x, W, topk_weights, topk_ids, *, e0, adt="fp8", maxm=512, cfg=N
         C2=cfg["c2"], PF=cfg["pf"], ROWV=tuple(cfg["rowv"]), MAXM=maxm,
         SCH=cfg.get("sch", 3), DBG=cfg.get("dbg", 0), ACT=act)
     s = _scratch(x.device, adt, maxm, H, I, info["CAP"], info["NMBMAX"])
-    out = torch.empty((M, H), dtype=torch.bfloat16, device=x.device)
+    if out is None:
+        out = torch.empty((M, H), dtype=torch.bfloat16, device=x.device)
     grid = NUM_CU * cfg["wpc"]
     _run_compiled(
         launch, x.data_ptr(), s["x8"].data_ptr(), s["xs"].data_ptr(), topk_ids.data_ptr(),

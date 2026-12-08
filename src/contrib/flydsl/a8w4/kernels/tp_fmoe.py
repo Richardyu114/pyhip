@@ -146,7 +146,7 @@ def compile_a8w4_fmoe_bm64(*, D_HIDDEN, D_INTER, NE, TOPK=8, b_cache_mod=2,
                            waves_per_eu=2, dyn_rows=True, xcd=True, ksplit=1, act="silu"):
     H, INTER = D_HIDDEN, D_INTER
     assert act in ("silu", "situv2"), act
-    assert INTER % 256 == 0 and H % TILE_K1 == 0 and H % TILE_N2 == 0
+    assert INTER % 128 == 0 and H % TILE_K1 == 0 and H % TILE_N2 == 0
     NH = INTER // 128  # gemm1 column chunks of 128 = gemm2 K groups (one scale each)
     # ksplit > 1: the NH chunks of an expert block are split over ksplit CTAs; each
     # runs gemm1 for its chunks and gemm2 over that K slice (partial sums, atomics)
@@ -161,8 +161,9 @@ def compile_a8w4_fmoe_bm64(*, D_HIDDEN, D_INTER, NE, TOPK=8, b_cache_mod=2,
     W1_K0 = H // 128
     SC1_STRIDE = (H // 256) * 64
     W2_K0 = INTER // 128
-    SC2_STRIDE = (INTER // 256) * 64
-    WS2_BYTES = NE * H * (INTER // 32)
+    SC2_K_PAD = ((INTER + 255) // 256) * 256  # shuffle_scale pads K to 256
+    SC2_STRIDE = (SC2_K_PAD // 256) * 64
+    WS2_BYTES = NE * H * (SC2_K_PAD // 32)
     kname = (f"a8w4_fmoe_bm64_h{H}_i{INTER}_ne{NE}_k{TOPK}_bcm{b_cache_mod}"
              f"_w{waves_per_eu}{'_dyn' if dyn_rows else ''}{'_xcd' if xcd else ''}"
              f"{f'_ks{ksplit}' if ksplit > 1 else ''}{'' if act == 'silu' else '_' + act}"

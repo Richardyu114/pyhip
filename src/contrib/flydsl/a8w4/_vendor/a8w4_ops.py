@@ -21,9 +21,9 @@ def _pointer(address, dtype, alignment=16):
 
 
 def _scale_index(row, group, groups):
-    # shuffle_scale: [rows/32, groups/8, 4, 16, 2, 2].
+    # shuffle_scale: [rows/32, groups/8, 4, 16, 2, 2], groups padded to a multiple of 8.
     return (
-        (row // 32) * (groups * 32)
+        (row // 32) * ((groups + 7) // 8 * 256)
         + (group // 8) * 256
         + (group % 4) * 64
         + (row % 16) * 4

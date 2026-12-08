@@ -5,8 +5,10 @@
     pytest a8w4/tests/test_a8w4_moe.py -q          # from the directory holding a8w4/
 
 * every kernel family vs the fp8-emulating fp32 reference, on the MiMo-V2.6-Flash
-  TP8 and EP8 per-rank shapes (EP: rank 3, global expert ids);
+  TP8 and EP8 per-rank shapes (EP: rank 3, global expert ids) and the
+  Kimi-K3.1-Pro TP8 per-rank shape (inter_dim 384, an odd multiple of 128);
 * ``a8w4_moe`` with the tuned table, including token counts between tuned points;
+* a caller's ``out`` buffer on every kernel family;
 * the table's act key (SiTUv2 rows, SiLU fallback, tables without the act column);
 * CUDA-graph capture: only graph-safe configs are picked, replay matches eager;
 * SiTUv2 on every kernel family (TP and EP, incl. ``a8w4_moe_dyn``);
@@ -34,6 +36,7 @@ from a8w4 import (  # noqa: E402
 )
 from a8w4 import ref as R  # noqa: E402
 from a8w4.moe import FIELDS  # noqa: E402
+from a8w4.weights import is_prepared, prepare_weights, shuffle_mxfp4, weight_dict  # noqa: E402
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
@@ -42,11 +45,14 @@ pytestmark = pytest.mark.skipif(
 
 COS_TOL = 5e-3
 # name: (H, I, E local, E global, topk, expert_offset)
-SHAPES = {"tp8": (4096, 256, 256, 256, 8, 0), "ep8": (4096, 2048, 32, 256, 8, 96)}
+SHAPES = {"tp8": (4096, 256, 256, 256, 8, 0), "ep8": (4096, 2048, 32, 256, 8, 96),
+          "tp8_i384": (3584, 384, 896, 896, 16, 0)}
 CONFIGS = {
     "tp8": ["tp2k bm32 g1bcm1 g2base", "tp2k bm64 g1bcm2 g2nt4", "tp1k bcm2 ks1", "tp1kq bcm1"],
     "ep8": ["tp2k bm32 g1bcm1 g2base", "tp1k bcm1 ks4", "tp1k bcm2 ks8", "ep3k t16", "ep3k s16",
             "ep3k s32", "ep3k m64", "ep3k l128", "ep1k m512"],
+    "tp8_i384": ["tp2k bm32 g1bcm2 g2base", "tp2k bm64 g1bcm1 g2base", "tp1k bcm1 ks1",
+                 "tp1k bcm2 ks3"],
 }
 _W = {}
 
@@ -66,10 +72,28 @@ def data(case, tokens, act="silu", situ=None, seed=0):
 
 
 def test_weights_layout():
-    W, _ = weights("ep8")
-    n = W["w2_scale"].numel() - W["w2_exp"].numel() * 4
-    assert W["w2_exp"].data_ptr() == W["w2_scale"][n:].data_ptr()
-    assert W["w1_exp"].shape == W["w1"].shape[:2] and W["w2_exp"].shape == W["w2"].shape[:2]
+    """The exponents are views into the scale tails, so the four tensors rebuild the
+    dict; aiter's own layout (the input of ``prepare_weights``) is told apart."""
+    W, raw = weights("ep8")
+    tensors = [W[k] for k in ("w1", "w2", "w1_scale", "w2_scale")]
+    rebuilt = weight_dict(*tensors)
+    for name in ("w1", "w2"):
+        scale, exp = W[name + "_scale"], W[name + "_exp"]
+        assert exp.shape == W[name].shape[:2]
+        assert exp.data_ptr() == scale[scale.numel() - exp.numel() * 4:].data_ptr()
+        assert rebuilt[name + "_exp"].data_ptr() == exp.data_ptr()
+    assert is_prepared(*tensors)
+    assert not is_prepared(*shuffle_mxfp4(raw["w1q"], raw["w1s"], raw["w2q"], raw["w2s"]))
+
+
+def test_prepare_weights_chunks(monkeypatch):
+    """``prepare_weights`` transforms a few experts at a time (this shape ends on a
+    partial chunk); the result is that of one pass over all of them."""
+    W, raw = weights("tp8_i384")
+    monkeypatch.setattr("a8w4.weights.PREP_CHUNK_BYTES", 1 << 40)
+    whole = prepare_weights(*shuffle_mxfp4(raw["w1q"], raw["w1s"], raw["w2q"], raw["w2s"]))
+    for name in ("w1", "w2", "w1_scale", "w2_scale"):
+        assert torch.equal(W[name], whole[name]), name
 
 
 @pytest.mark.parametrize("case,name", [(c, n) for c in SHAPES for n in CONFIGS[c]])
@@ -85,6 +109,22 @@ def test_config_vs_ref(case, name, tokens):
     assert R.cos_diff(ref, out.float()) < COS_TOL
 
 
+@pytest.mark.parametrize("case,name", [
+    ("tp8", "tp2k bm32 g1bcm1 g2base"), ("tp8", "tp1k bcm2 ks1"), ("tp8", "tp1kq bcm1"),
+    ("ep8", "ep3k s16"), ("ep8", "ep1k m512"), ("tp8_i384", "tp1k bcm1 ks1")])
+def test_out_buffer(case, name):
+    """The result is written into the caller's buffer, whatever it held."""
+    H, I, E, EGl, K, e0 = SHAPES[case]
+    W, x, tw, ti, ref = data(case, 77, seed=11)
+    buf = torch.full((77, H), float("nan"), dtype=torch.bfloat16, device=x.device)
+    out = run_config(name, x, W, tw, ti, expert_offset=e0, num_experts=EGl, out=buf)
+    assert out is buf
+    assert R.cos_diff(ref, buf.float()) < COS_TOL
+    for bad in (x, buf[:, :-1], buf.float()):  # overlaps x / wrong shape / wrong dtype
+        with pytest.raises(ValueError):
+            run_config(name, x, W, tw, ti, expert_offset=e0, num_experts=EGl, out=bad)
+
+
 @pytest.mark.parametrize("case", list(SHAPES))
 @pytest.mark.parametrize("tokens", [1, 5, 100, 1000, 5000])
 def test_tuned_dispatch(case, tokens):
@@ -94,8 +134,13 @@ def test_tuned_dispatch(case, tokens):
     assert R.cos_diff(ref, out.float()) < COS_TOL
 
 
-@pytest.mark.parametrize("case,tokens", [("tp8", 64), ("tp8", 4096), ("ep8", 16), ("ep8", 256)])
-def test_cuda_graph(case, tokens):
+# rerun_tol: 1 - cos between two runs of one call (bf16 atomic accumulation, no fixed
+# order). Two eager runs of tp8 at 4096 tokens measure 0.8e-5 to 1.0e-5; top-16 adds
+# twice as many terms per output element as top-8
+@pytest.mark.parametrize("case,tokens,rerun_tol", [
+    ("tp8", 64, 1e-5), ("tp8", 4096, 2e-5), ("ep8", 16, 1e-5), ("ep8", 256, 1e-5),
+    ("tp8_i384", 8, 5e-5)])
+def test_cuda_graph(case, tokens, rerun_tol):
     H, I, E, EGl, K, e0 = SHAPES[case]
     W, x, tw, ti, ref = data(case, tokens, seed=5)
     cfg = lookup_config((H, I, E, EGl, K), tokens, capturing=True)
@@ -110,7 +155,7 @@ def test_cuda_graph(case, tokens):
         g.replay()
         torch.cuda.synchronize()
         assert R.cos_diff(ref, out.float()) < COS_TOL
-    assert R.cos_diff(eager.float(), out.float()) < 1e-5
+    assert R.cos_diff(eager.float(), out.float()) < rerun_tol
 
 
 @pytest.mark.parametrize("case,name", [(c, n) for c in SHAPES for n in CONFIGS[c]])
@@ -122,7 +167,8 @@ def test_situv2_config(case, name):
     assert R.cos_diff(ref, out.float()) < COS_TOL
 
 
-@pytest.mark.parametrize("case,tokens", [("tp8", 100), ("ep8", 5), ("ep8", 3000)])
+@pytest.mark.parametrize("case,tokens", [("tp8", 100), ("ep8", 5), ("ep8", 3000),
+                                         ("tp8_i384", 7), ("tp8_i384", 3000)])
 def test_situv2_dispatch(case, tokens):
     """SiTUv2 calls pick from the table's situv2 rows (EP shape: an EP kernel)."""
     H, I, E, EGl, K, e0 = SHAPES[case]

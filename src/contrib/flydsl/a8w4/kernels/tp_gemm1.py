@@ -1201,20 +1201,23 @@ def prep_w1_predelta(w1_u8, w1_scale_u8, w1_exp):
     which the kernel decodes to 0) set to 0. ``w1_exp``: ``channel_exponents``.
 
     W bytes are (N/16, K/128, klane 4, nlane 16, 16 B): 16 B = the 32-K group
-    kg = k128*4 + klane of column n = n16*16 + nlane. Scale bytes are (N/32, K/256,
+    kg = k128*4 + klane of column n = n16*16 + nlane. Scale bytes are (N/32, K256,
     klane 4, nlane 16, kpack 2, npack 2): column n32*32 + npack*16 + nlane, group
-    k256*8 + kpack*4 + klane."""
+    k256*8 + kpack*4 + klane. K256 = ceil(K / 256): the shuffle pads the groups to
+    a multiple of 8 (K = 384: 12 groups stored as 16); the kernels do not use the pad."""
     NT = w1_exp.numel()  # all experts' output channels
     K = w1_u8.numel() * 2 // NT
     G = K // 32
-    assert K % 256 == 0 and NT % 32 == 0 and w1_scale_u8.numel() == NT * G
-    s6 = w1_scale_u8.reshape(NT // 32, K // 256, 4, 16, 2, 2)
-    code = s6.permute(0, 5, 3, 1, 4, 2).reshape(NT, G).to(torch.int32)
+    K256 = (K + 255) // 256
+    assert K % 128 == 0 and NT % 32 == 0 and w1_scale_u8.numel() == NT * K256 * 8
+    s6 = w1_scale_u8.reshape(NT // 32, K256, 4, 16, 2, 2)
+    code = s6.permute(0, 5, 3, 1, 4, 2).reshape(NT, K256 * 8)[:, :G].to(torch.int32)
     max_code = w1_exp.reshape(NT, 1).to(torch.int32)
     assert torch.equal(code.amax(-1, keepdim=True), max_code), "channel max mismatch"
     diff = max_code - code
     d8 = (diff.clamp(max=11) * 8).to(torch.uint8)
-    s = d8.view(NT // 32, 2, 16, K // 256, 2, 4).permute(0, 3, 5, 2, 4, 1)
+    d8 = torch.nn.functional.pad(d8, (0, K256 * 8 - G))
+    s = d8.view(NT // 32, 2, 16, K256, 2, 4).permute(0, 3, 5, 2, 4, 1)
     flushed = (diff > 11).view(NT // 16, 16, K // 128, 4).permute(0, 2, 3, 1)
     w = w1_u8.reshape(NT // 16, K // 128, 4, 16, 16).clone()
     w[flushed] = 0
